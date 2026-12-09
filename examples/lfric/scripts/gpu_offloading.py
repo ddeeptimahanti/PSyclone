@@ -10,6 +10,7 @@ Also adds redundant computation to the level-1 halo for setval_* generically.
 
 '''
 import os
+import re
 import sys
 from psyclone.domain.common.transformations import (
     KernelInlineTrans, KernelModuleInlineTrans)
@@ -18,7 +19,8 @@ from psyclone.domain.lfric.lfric_builtins import LFRicBuiltIn
 from psyclone.domain.lfric.transformations import (
     LFRicRedundantComputationTrans, LFRicLoopFuseTrans)
 from psyclone.psyir.nodes import (
-    Call, Directive, IntrinsicCall, Loop, Routine, Schedule)
+    Call, Directive, IntrinsicCall, Loop, OMPTargetDirective, Routine, Schedule)
+from psyclone.psyir.symbols import ArrayType, UnsupportedFortranType
 from psyclone.psyir.transformations import (
     ACCKernelsTrans, Matmul2CodeTrans, OMPTargetTrans, TransformationError,
     OMPDeclareTargetTrans, OMPParallelTrans)
@@ -48,6 +50,67 @@ INLINE_EXCLUSIONS = [
 OFFLOAD_DIRECTIVES = os.getenv('LFRIC_OFFLOAD_DIRECTIVES', "none")
 
 RESOLVE_IMPORTS = ['constants_mod']
+
+# Discrete-memory GPUs (e.g. AMD MI250X) need every array used in a target
+# region to be mapped explicitly; unified-memory devices (e.g. GH200) do not.
+EXPLICIT_MAPS = os.getenv('LFRIC_OFFLOAD_EXPLICIT_MAPS', "false").lower() in (
+    "1", "true", "yes", "on")
+
+
+
+def _is_array(symbol) -> bool:
+    '''
+    :param symbol: the symbol to check.
+    :type symbol: :py:class:`psyclone.psyir.symbols.Symbol`
+
+    :returns: whether the symbol is an array (including pointer/allocatable
+              arrays that PSyclone holds as UnsupportedFortranType).
+    '''
+    datatype = getattr(symbol, "datatype", None)
+    if isinstance(datatype, ArrayType):
+        return True
+    if isinstance(datatype, UnsupportedFortranType):
+        return re.search(
+            rf"(dimension\s*\()|(::\s*{re.escape(symbol.name)}\s*\()",
+            datatype.declaration, re.IGNORECASE) is not None
+    return False
+
+
+class OMPTargetMapDirective(OMPTargetDirective):
+    '''An OpenMP TARGET directive with explicit map clauses for all of the
+    arrays accessed in its region. Arrays are mapped 'tofrom' on every
+    region so that host-side halo exchanges always see up-to-date data.
+
+    '''
+    def begin_string(self):
+        '''
+        :returns: the opening statement of this directive including the
+                  map clause.
+        :rtype: str
+
+        '''
+        string = super().begin_string()
+        routine = self.ancestor(Routine)
+        names = set()
+        for sig in self.reference_accesses().all_signatures:
+            if sig.is_structure:
+                continue
+            symbol = routine.symbol_table.lookup(sig.var_name, otherwise=None)
+            if symbol is not None and _is_array(symbol):
+                names.add(symbol.name)
+        # One map clause per array, wrapped to keep lines within the
+        # free-form Fortran line-length limit.
+        line = string
+        for name in sorted(names):
+            clause = f" map(tofrom: {name})"
+            if len(line) + len(clause) > 90:
+                string += " &\n!$omp&"
+                line = "!$omp&"
+            string += clause
+            line += clause
+        return string
+
+
 
 
 def _replace_matmuls(sched: Schedule):
@@ -107,12 +170,21 @@ def trans(psyir):
         kernels_trans = None
         gpu_region_trans = OMPTargetTrans()
         gpu_annotation_trans = OMPDeclareTargetTrans()
+        def _apply_region(loop):
+            """Wrap the offloaded loop in an OpenMP target region."""
+            gpu_region_trans.apply(loop.ancestor(Directive))
+            if EXPLICIT_MAPS:
+                loop.ancestor(OMPTargetDirective).__class__ = (
+                    OMPTargetMapDirective)
     elif OFFLOAD_DIRECTIVES.startswith("acc"):
         # Use OpenACC offloading
         loop_offloading_trans = ACCLoopTrans()
         kernels_trans = ACCKernelsTrans()
         gpu_region_trans = ACCParallelTrans(default_present=False)
         gpu_annotation_trans = ACCRoutineTrans()
+        def _apply_region(loop):
+            """Wrap the offloaded loop in an OpenACC region."""
+            gpu_region_trans.apply(loop.ancestor(Directive))
     else:
         print(f"The PSyclone transformation script expects the "
               f"LFRIC_OFFLOAD_DIRECTIVES to be set to 'omp', 'omp_uniform', "
@@ -161,6 +233,13 @@ def trans(psyir):
                     # not need inlining/annotations.
                     continue
 
+                # With explicit maps on discrete-memory AMD GPUs, retain the
+                # tested conservative behaviour: offload built-ins only.
+                # Other kernels are threaded on the CPU.
+                if EXPLICIT_MAPS and OFFLOAD_DIRECTIVES.startswith("omp"):
+                    failed_to_offload.add(kern.name.lower())
+                    print(f"Not offloading kernel '{kern.name}' on AMD GPUs")
+                    continue
                 # Attempt to module-inline the kernel.
                 try:
                     mod_inline_trans.apply(kern)
@@ -234,12 +313,12 @@ def trans(psyir):
                     if loop.loop_type == "cells_in_colour":
                         loop_offloading_trans.apply(
                             loop, options={"independent": True})
-                        gpu_region_trans.apply(loop.ancestor(Directive))
+                        _apply_region(loop)
                         print(f"Offload with cell colouring: {kernel_names}")
                     if loop.loop_type == "":
                         loop_offloading_trans.apply(
                             loop, options={"independent": True})
-                        gpu_region_trans.apply(loop.ancestor(Directive))
+                        _apply_region(loop)
                         print(f"Offload independent loop: {kernel_names}")
                     if loop.loop_type == "dof":
                         # Loops over dofs can contains reductions
@@ -253,7 +332,7 @@ def trans(psyir):
                             # a TransformationError captured below
                             loop_offloading_trans.apply(
                                 loop, options={"independent": True})
-                            gpu_region_trans.apply(loop.ancestor(Directive))
+                            _apply_region(loop)
                         print(f"Offload with dof loop: {kernel_names}")
                         # Alternatively we could use loop parallelism with
                         # reduction clauses
@@ -271,3 +350,4 @@ def trans(psyir):
                     otrans.apply(loop, options={"reprod": True})
                     kernel_names = [kn.name for kn in loop.kernels()]
                     print(f"Added OMP threading to loop with {kernel_names}")
+
