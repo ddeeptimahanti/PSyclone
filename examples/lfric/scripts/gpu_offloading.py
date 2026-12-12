@@ -32,10 +32,13 @@ from psyclone.psyir.transformations import ACCLoopTrans
 
 
 # Names of any invoke that we won't add any GPU offloading
+# blpert kernel inlining creates symbol names > 63 characters.
 INVOKE_EXCLUSIONS = [
     # Uses globals arrays not annotated with "declare target"
     "invoke_6_nudging_ecmwf_vert_interp_kernel_type",
+    "blpert_main_alg_mod_psy"
 ]
+
 
 # We won't attempt to inline calls to routines or kernels with these names
 # because they're not computationally important or cause runtime errors.
